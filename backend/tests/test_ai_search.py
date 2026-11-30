@@ -9,7 +9,7 @@ import numpy as np
 from backend.config import MeTubeConfig, save_config
 from backend.db.database import get_db_manager
 from backend.indexer.ai_clip import ClipVectorStore
-from backend.indexer.ai_faces import recluster_faces
+from backend.indexer.ai_faces import FaceVectorStore, recluster_faces
 
 
 def test_clip_vector_store_search_and_similarity(tmp_path: Path) -> None:
@@ -101,3 +101,44 @@ def test_face_clustering_and_manual_override_persistence(tmp_path: Path, monkeyp
         assert assigned_pid == p1
 
     db.safe_disconnect()
+
+
+def test_buffered_clip_and_face_vector_stores_persist_across_multi_appends(tmp_path: Path) -> None:
+    data_dir = tmp_path / ".metube-data"
+
+    # Multi-append to ClipVectorStore before save(), then reload and search
+    clip = ClipVectorStore()
+    e1 = np.zeros(512, dtype=np.float32)
+    e1[0] = 1.0
+    e2 = np.zeros(512, dtype=np.float32)
+    e2[1] = 1.0
+    e3 = np.zeros(512, dtype=np.float32)
+    e3[2] = 1.0
+    clip.add_vectors(data_dir, [(1, 0, e1)])
+    clip.add_vectors(data_dir, [(2, 0, e2), (3, 1500, e3)])
+    assert clip.has_media(data_dir, 2)
+    # Search before save() materializes buffered batches
+    pre_hits = clip.search_by_vector(data_dir, e2, top_k=3)
+    assert pre_hits[0][0] == 2
+    clip.save()
+
+    clip_reloaded = ClipVectorStore()
+    post_hits = clip_reloaded.search_by_vector(data_dir, e3, top_k=3)
+    assert post_hits[0][0] == 3
+    assert post_hits[0][2] == 1500
+
+    # Multi-append to FaceVectorStore before save(), verify monotonic indices and reload
+    faces = FaceVectorStore()
+    idx0 = faces.append_embedding(data_dir, e1)
+    idx1 = faces.append_embedding(data_dir, e2)
+    idx2 = faces.append_embedding(data_dir, e3)
+    assert (idx0, idx1, idx2) == (0, 1, 2)
+    faces.save()
+
+    faces_reloaded = FaceVectorStore()
+    idx3 = faces_reloaded.append_embedding(data_dir, e1)
+    assert idx3 == 3
+    vecs = faces_reloaded.get_vectors(data_dir)
+    assert vecs.shape == (4, 512)
+    assert np.allclose(vecs[1], e2, atol=1e-5)
+    faces_reloaded.save()

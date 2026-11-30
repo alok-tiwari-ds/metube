@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import signal
 import time
 from pathlib import Path
 
@@ -136,6 +137,11 @@ def index(stage: str, limit: int | None) -> None:
     db = get_db_manager()
     db.configure(cfg.data_dir, disconnected=False)
     pipe = get_pipeline()
+
+    def _on_sigterm(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt()
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     pipe.start(stage=stage, limit=limit, cfg=cfg)
     try:
         while True:
@@ -151,6 +157,7 @@ def index(stage: str, limit: int | None) -> None:
         click.echo("\nStopping cleanly & saving checkpoints...")
         pipe.stop()
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
         db.safe_disconnect()
 
 

@@ -1,12 +1,14 @@
 """Resumable 3-stage background indexing pipeline (Stage 1: Scan/DB, Stage 2: Thumbs/Sprites, Stage 3: CLIP+Faces)."""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -700,19 +702,58 @@ class IndexPipeline:
 
         _flush_thumb_batch()
 
-    def _extract_video_keyframes(self, src_path: Path, duration_ms: int | None, max_frames: int = 8) -> list[tuple[int, Image.Image]]:
-        """Sample up to max_frames PIL images using fast input keyframe seeking."""
+    def _load_sprite_frames(self, data_dir: Path, media_id: int, max_frames: int = 8) -> list[tuple[int, Image.Image]]:
+        """Slice evenly spaced frames from an existing Stage 2 sprite sheet (~8ms, zero ffmpeg)."""
+        s_webp = sprite_webp_path(data_dir, media_id)
+        s_json = sprite_json_path(data_dir, media_id)
+        if not (s_webp.exists() and s_json.exists()):
+            return []
+        try:
+            meta = json.loads(s_json.read_text(encoding="utf-8"))
+            count = int(meta.get("count") or 0)
+            cols = max(1, int(meta.get("cols") or 8))
+            fw = int(meta.get("frame_w") or 160)
+            fh = int(meta.get("frame_h") or 90)
+            ts_list = meta.get("timestamps_ms") or []
+            if count <= 0:
+                return []
+            if count <= max_frames:
+                indices = list(range(count))
+            else:
+                step = (count - 1) / max(1, max_frames - 1)
+                indices = sorted({min(count - 1, int(round(i * step))) for i in range(max_frames)})
+            frames: list[tuple[int, Image.Image]] = []
+            with Image.open(s_webp) as sheet:
+                rgb_sheet = sheet.convert("RGB")
+                sw, sh = rgb_sheet.size
+                for idx in indices:
+                    col = idx % cols
+                    row = idx // cols
+                    x0 = col * fw
+                    y0 = row * fh
+                    if x0 + fw <= sw and y0 + fh <= sh:
+                        tile = rgb_sheet.crop((x0, y0, x0 + fw, y0 + fh))
+                        ts_ms = int(ts_list[idx]) if idx < len(ts_list) else idx * 1000
+                        frames.append((ts_ms, tile))
+            return frames
+        except Exception:
+            return []
+
+    def _extract_video_keyframes(self, src_path: Path, duration_ms: int | None, max_frames: int = 4) -> list[tuple[int, Image.Image]]:
+        """Sample up to max_frames PIL images using parallel fast input keyframe seeking."""
         import io
         dur_sec = max(1.0, (duration_ms or 4000) / 1000.0)
         count = min(max_frames, max(1, int(dur_sec // 2) + 1))
         span = max(0.5, dur_sec - 0.5)
         seek_times = [min(span, 0.2 + (i * span) / max(1, count)) for i in range(count)]
-        frames: list[tuple[int, Image.Image]] = []
-        for t_sec in seek_times:
+
+        def _fetch_one(t_sec: float) -> tuple[int, Image.Image] | None:
             cmd = [
                 "ffmpeg",
                 "-v",
                 "error",
+                "-threads",
+                "1",
                 "-ss",
                 f"{t_sec:.2f}",
                 "-noaccurate_seek",
@@ -734,9 +775,20 @@ class IndexPipeline:
             if res.returncode == 0 and res.stdout:
                 try:
                     with Image.open(io.BytesIO(res.stdout)) as im:
-                        frames.append((int(t_sec * 1000), im.convert("RGB")))
+                        return (int(t_sec * 1000), im.convert("RGB"))
                 except Exception:
-                    pass
+                    return None
+            return None
+
+        if len(seek_times) <= 1:
+            one = _fetch_one(seek_times[0]) if seek_times else None
+            return [one] if one is not None else []
+
+        frames: list[tuple[int, Image.Image]] = []
+        with ThreadPoolExecutor(max_workers=min(4, len(seek_times))) as ex:
+            for item in ex.map(_fetch_one, seek_times):
+                if item is not None:
+                    frames.append(item)
         return frames
 
     def _run_stage3_ai(
@@ -746,13 +798,17 @@ class IndexPipeline:
         cfg: MeTubeConfig,
         limit: int | None = None,
     ) -> None:
+        total_threads = max(1, cfg.ai_threads)
+        ai_workers = 2 if total_threads >= 4 else 1
+        threads_per_worker = max(1, total_threads // ai_workers)
+
         clip_emb = get_clip_embedder()
-        clip_emb._threads = max(1, cfg.ai_threads)
+        clip_emb.configure_runtime(threads=threads_per_worker, pool_size=ai_workers)
         clip_store = get_clip_store()
         clip_store.configure(data_dir)
 
         face_emb = get_face_embedder()
-        face_emb._threads = max(1, cfg.ai_threads)
+        face_emb.configure_runtime(threads=threads_per_worker, pool_size=ai_workers)
         face_store = get_face_store()
         face_store.configure(data_dir)
 
@@ -774,9 +830,14 @@ class IndexPipeline:
         rows = conn.execute(sql).fetchall()
         total = len(rows)
         self._update(stage="stage3_ai", total=total, processed=0, current_item="Running offline AI...")
+        if total == 0:
+            return
         t0 = time.monotonic()
 
         new_faces_added = 0
+        done_count = 0
+        pending_clip_entries: list[tuple[int, int, np.ndarray]] = []
+        pending_face_entries: list[tuple[int, int, dict[str, Any]]] = []
         pending_flag_updates: list[tuple[int, int, int]] = []  # (clip_done, face_done, mid)
 
         face_vecs = face_store.get_vectors(data_dir) if face_ok else np.zeros((0, 512), dtype=np.float32)
@@ -788,10 +849,41 @@ class IndexPipeline:
         } if face_ok else set()
 
         def _flush_ai_checkpoint() -> None:
+            nonlocal new_faces_added
+            if pending_clip_entries:
+                clip_store.add_vectors(data_dir, pending_clip_entries)
+            buffered_faces: list[tuple[int, int, dict[str, Any], int]] = []
+            for m_id, frame_ms, det in pending_face_entries:
+                emb_idx = face_store.append_embedding(data_dir, det["embedding"])
+                buffered_faces.append((m_id, frame_ms, det, emb_idx))
+
+            # Persist numpy vector stores atomically BEFORE committing SQLite rows/flags
             clip_store.save()
             face_store.save()
-            if pending_flag_updates:
+
+            if buffered_faces or pending_flag_updates:
                 with self._db.write_tx() as wconn:
+                    for m_id, frame_ms, det, emb_idx in buffered_faces:
+                        cur = wconn.execute(
+                            """
+                            INSERT INTO faces (media_id, frame_ms, bbox_x, bbox_y, bbox_w, bbox_h, det_score, embedding_idx)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                m_id,
+                                frame_ms,
+                                det["bbox_x"],
+                                det["bbox_y"],
+                                det["bbox_w"],
+                                det["bbox_h"],
+                                det["det_score"],
+                                emb_idx,
+                            ),
+                        )
+                        fid = int(cur.lastrowid)
+                        save_face_crop(data_dir, fid, det["crop"])
+                        existing_face_media.add(m_id)
+                        new_faces_added += 1
                     for c_done, f_done, m_id in pending_flag_updates:
                         wconn.execute(
                             """
@@ -802,113 +894,180 @@ class IndexPipeline:
                             """,
                             (c_done, f_done, m_id),
                         )
-                pending_flag_updates.clear()
+            pending_clip_entries.clear()
+            pending_face_entries.clear()
+            pending_flag_updates.clear()
 
-        for idx, r in enumerate(rows, start=1):
-            if self._wait_if_paused():
-                _flush_ai_checkpoint()
-                return
+        def _decode_item(r: sqlite3.Row, need_clip: bool, need_faces: bool) -> Any:
             mid = int(r["id"])
             src = takeout_root / r["rel_path"]
-            self._update(processed=idx - 1, current_item=r["rel_path"])
-            if not src.exists():
-                continue
+            if r["media_type"] == "photo":
+                p_file = preview_path(data_dir, mid)
+                t_file = thumb_path(data_dir, mid)
+                if need_faces:
+                    img_src = p_file if p_file.exists() else src
+                    with _open_image_best(img_src, draft_size=(800, 800)) as im:
+                        im.thumbnail((800, 800), Image.Resampling.BILINEAR)
+                        rgb = np.asarray(im)
+                        return ("photo", im.copy(), rgb)
+                img_src = t_file if t_file.exists() else src
+                with _open_image_best(img_src, draft_size=(400, 400)) as im:
+                    return ("photo", im.copy(), None)
 
-            try:
-                want_clip = clip_ok and r["clip_indexed"] == 0
-                want_faces = face_ok and r["faces_indexed"] == 0
+            # Video decoding path
+            if need_faces:
+                max_f = 6 if (r["duration_ms"] or 0) > 60_000 else 4
+                frames = self._extract_video_keyframes(src, r["duration_ms"], max_frames=max_f)
+            else:
+                frames = self._load_sprite_frames(data_dir, mid, max_frames=8)
+                if not frames:
+                    frames = self._extract_video_keyframes(src, r["duration_ms"], max_frames=4)
+            if not frames:
+                t_file = thumb_path(data_dir, mid)
+                if t_file.exists():
+                    with Image.open(t_file) as im:
+                        frames = [(0, im.convert("RGB"))]
+            return ("video", frames)
 
-                # Reuse previously persisted CLIP/Face embeddings if DB flag wasn't committed before an earlier stop
-                reused_clip = want_clip and clip_store.has_media(data_dir, mid)
-                reused_faces = want_faces and (mid in existing_face_media)
+        def _infer_item(
+            r: sqlite3.Row,
+            want_clip: bool,
+            want_faces: bool,
+            need_clip: bool,
+            need_faces: bool,
+            decoded: Any,
+        ) -> tuple[int, str, bool, bool, list[tuple[int, int, np.ndarray]], list[tuple[int, int, dict[str, Any]]]]:
+            mid = int(r["id"])
+            clip_out: list[tuple[int, int, np.ndarray]] = []
+            face_out: list[tuple[int, int, dict[str, Any]]] = []
 
-                need_clip = want_clip and not reused_clip
-                need_faces = want_faces and not reused_faces
-
-                if not need_clip and not need_faces:
-                    if reused_clip or reused_faces:
-                        pending_flag_updates.append((1 if reused_clip else 0, 1 if reused_faces else 0, mid))
-                        if len(pending_flag_updates) >= 20:
-                            _flush_ai_checkpoint()
-                    elapsed = max(0.01, time.monotonic() - t0)
-                    self._update(processed=idx, items_per_sec=round(idx / elapsed, 1))
-                    continue
-
-                if r["media_type"] == "photo":
-                    # Prefer generated preview/thumb to minimize USB RAW decoding overhead
-                    p_file = preview_path(data_dir, mid)
-                    t_file = thumb_path(data_dir, mid)
+            if decoded[0] == "photo":
+                _, im, rgb = decoded
+                if need_clip:
+                    vec = clip_emb.encode_images(data_dir, [im])[0]
+                    clip_out.append((mid, 0, vec))
+                if need_faces and rgb is not None:
+                    for det in face_emb.detect_and_embed(data_dir, rgb):
+                        face_out.append((mid, 0, det))
+            else:
+                _, frames = decoded
+                if frames:
+                    if need_clip:
+                        vecs = clip_emb.encode_images(data_dir, [f[1] for f in frames])
+                        for i in range(len(frames)):
+                            clip_out.append((mid, frames[i][0], vecs[i]))
                     if need_faces:
-                        img_src = p_file if p_file.exists() else src
-                        with _open_image_best(img_src) as full_im:
-                            full_im.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
-                            rgb = np.asarray(full_im.convert("RGB"))
-                            if need_clip:
-                                vec = clip_emb.encode_images(data_dir, [full_im])[0]
-                                clip_store.add_vectors(data_dir, [(mid, 0, vec)])
-                            detected = face_emb.detect_and_embed(data_dir, rgb)
-                            if detected:
-                                with self._db.write_tx() as wconn:
-                                    for d in detected:
-                                        emb_idx = face_store.append_embedding(data_dir, d["embedding"])
-                                        cur = wconn.execute(
-                                            """
-                                            INSERT INTO faces (media_id, frame_ms, bbox_x, bbox_y, bbox_w, bbox_h, det_score, embedding_idx)
-                                            VALUES (?, 0, ?, ?, ?, ?, ?, ?)
-                                            """,
-                                            (mid, d["bbox_x"], d["bbox_y"], d["bbox_w"], d["bbox_h"], d["det_score"], emb_idx),
-                                        )
-                                        fid = int(cur.lastrowid)
-                                        save_face_crop(data_dir, fid, d["crop"])
-                                        new_faces_added += 1
-                                existing_face_media.add(mid)
-                    elif need_clip:
-                        img_src = t_file if t_file.exists() else src
-                        with _open_image_best(img_src) as im:
-                            vec = clip_emb.encode_images(data_dir, [im])[0]
-                            clip_store.add_vectors(data_dir, [(mid, 0, vec)])
-                else:
-                    frames = self._extract_video_keyframes(src, r["duration_ms"], max_frames=8)
-                    if not frames:
-                        t_file = thumb_path(data_dir, mid)
-                        if t_file.exists():
-                            with Image.open(t_file) as im:
-                                frames = [(0, im.convert("RGB"))]
-                    if frames:
-                        if need_clip:
-                            vecs = clip_emb.encode_images(data_dir, [f[1] for f in frames])
-                            clip_store.add_vectors(
-                                data_dir,
-                                [(mid, frames[i][0], vecs[i]) for i in range(len(frames))],
-                            )
-                        if need_faces:
-                            # Sample up to 4 frames for faces to keep video indexing fast
-                            step = max(1, len(frames) // 4)
-                            with self._db.write_tx() as wconn:
-                                for fms, fim in frames[::step][:4]:
-                                    rgb = np.asarray(fim)
-                                    for d in face_emb.detect_and_embed(data_dir, rgb):
-                                        emb_idx = face_store.append_embedding(data_dir, d["embedding"])
-                                        cur = wconn.execute(
-                                            """
-                                            INSERT INTO faces (media_id, frame_ms, bbox_x, bbox_y, bbox_w, bbox_h, det_score, embedding_idx)
-                                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                                            """,
-                                            (mid, fms, d["bbox_x"], d["bbox_y"], d["bbox_w"], d["bbox_h"], d["det_score"], emb_idx),
-                                        )
-                                        fid = int(cur.lastrowid)
-                                        save_face_crop(data_dir, fid, d["crop"])
-                                        new_faces_added += 1
-                            existing_face_media.add(mid)
+                        step = max(1, len(frames) // 4)
+                        for fms, fim in frames[::step][:4]:
+                            rgb = np.asarray(fim)
+                            for det in face_emb.detect_and_embed(data_dir, rgb):
+                                face_out.append((mid, fms, det))
+            return (mid, r["rel_path"], want_clip, want_faces, clip_out, face_out)
 
-                pending_flag_updates.append((1 if want_clip else 0, 1 if want_faces else 0, mid))
-            except Exception as exc:
-                self._update(errors=self._status["errors"] + 1, last_error=f"AI {r['rel_path']}: {exc}")
+        CHECKPOINT_EVERY = 200
+        MAX_IO_IN_FLIGHT = 8
+        MAX_AI_IN_FLIGHT = ai_workers * 2
 
-            if idx % 20 == 0:
+        row_iter = iter(rows)
+        rows_exhausted = False
+        io_active: dict[Future[Any], tuple[sqlite3.Row, bool, bool, bool, bool]] = {}
+        ai_active: dict[Future[Any], sqlite3.Row] = {}
+
+        def _maybe_checkpoint(force: bool = False) -> None:
+            total_pending = len(pending_flag_updates)
+            if force or total_pending >= CHECKPOINT_EVERY or len(pending_face_entries) >= 300:
                 _flush_ai_checkpoint()
-            elapsed = max(0.01, time.monotonic() - t0)
-            self._update(processed=idx, items_per_sec=round(idx / elapsed, 1))
+
+        with (
+            ThreadPoolExecutor(max_workers=4) as io_pool,
+            ThreadPoolExecutor(max_workers=ai_workers) as ai_pool,
+        ):
+            def _refill_io() -> None:
+                nonlocal rows_exhausted, done_count
+                while (
+                    not rows_exhausted
+                    and len(io_active) < MAX_IO_IN_FLIGHT
+                    and (len(io_active) + len(ai_active)) < (MAX_IO_IN_FLIGHT + MAX_AI_IN_FLIGHT)
+                ):
+                    try:
+                        r = next(row_iter)
+                    except StopIteration:
+                        rows_exhausted = True
+                        break
+
+                    mid = int(r["id"])
+                    src = takeout_root / r["rel_path"]
+                    if not src.exists():
+                        done_count += 1
+                        continue
+
+                    want_clip = clip_ok and r["clip_indexed"] == 0
+                    want_faces = face_ok and r["faces_indexed"] == 0
+                    reused_clip = want_clip and clip_store.has_media(data_dir, mid)
+                    reused_faces = want_faces and (mid in existing_face_media)
+                    need_clip = want_clip and not reused_clip
+                    need_faces = want_faces and not reused_faces
+
+                    if not need_clip and not need_faces:
+                        done_count += 1
+                        if reused_clip or reused_faces:
+                            pending_flag_updates.append((1 if reused_clip else 0, 1 if reused_faces else 0, mid))
+                            _maybe_checkpoint(force=False)
+                        elapsed = max(0.01, time.monotonic() - t0)
+                        self._update(processed=done_count, current_item=r["rel_path"], items_per_sec=round(done_count / elapsed, 1))
+                        continue
+
+                    fut = io_pool.submit(_decode_item, r, need_clip, need_faces)
+                    io_active[fut] = (r, want_clip, want_faces, need_clip, need_faces)
+
+            _refill_io()
+            while io_active or ai_active:
+                if self._wait_if_paused():
+                    for fut in list(io_active):
+                        fut.cancel()
+                    for fut in list(ai_active):
+                        fut.cancel()
+                    _maybe_checkpoint(force=True)
+                    return
+
+                wait_set = list(io_active.keys()) + list(ai_active.keys())
+                done_futs, _ = wait(wait_set, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    if fut in io_active:
+                        r, want_clip, want_faces, need_clip, need_faces = io_active.pop(fut)
+                        try:
+                            decoded = fut.result()
+                            afut = ai_pool.submit(_infer_item, r, want_clip, want_faces, need_clip, need_faces, decoded)
+                            ai_active[afut] = r
+                        except Exception as exc:
+                            done_count += 1
+                            self._update(
+                                processed=done_count,
+                                errors=self._status["errors"] + 1,
+                                last_error=f"AI {r['rel_path']}: {exc}",
+                            )
+                    elif fut in ai_active:
+                        r = ai_active.pop(fut)
+                        done_count += 1
+                        try:
+                            mid, rel_path, want_clip, want_faces, clip_out, face_out = fut.result()
+                            pending_clip_entries.extend(clip_out)
+                            pending_face_entries.extend(face_out)
+                            pending_flag_updates.append((1 if want_clip else 0, 1 if want_faces else 0, mid))
+                            _maybe_checkpoint(force=False)
+                            elapsed = max(0.01, time.monotonic() - t0)
+                            self._update(
+                                processed=done_count,
+                                current_item=rel_path,
+                                items_per_sec=round(done_count / elapsed, 1),
+                            )
+                        except Exception as exc:
+                            self._update(
+                                processed=done_count,
+                                errors=self._status["errors"] + 1,
+                                last_error=f"AI {r['rel_path']}: {exc}",
+                            )
+                _refill_io()
 
         _flush_ai_checkpoint()
         if new_faces_added > 0 and face_ok:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import queue
 import re
 import threading
 from functools import lru_cache
@@ -139,10 +140,26 @@ class ClipEmbedder:
     def __init__(self, ai_threads: int = 4) -> None:
         self._lock = threading.Lock()
         self._loaded_dir: Path | None = None
-        self._vision_sess: ort.InferenceSession | None = None
+        self._text_loaded_dir: Path | None = None
+        self._vision_pool: queue.Queue[ort.InferenceSession] | None = None
+        self._vision_in_name: str = ""
+        self._vision_out_name: str = ""
         self._text_sess: ort.InferenceSession | None = None
         self._tokenizer: ClipBPETokenizer | None = None
         self._threads = max(1, ai_threads)
+        self._pool_size = 1
+
+    def configure_runtime(self, threads: int, pool_size: int = 1) -> None:
+        new_threads = max(1, threads)
+        new_pool = max(1, pool_size)
+        with self._lock:
+            if new_threads != self._threads or new_pool != self._pool_size:
+                self._threads = new_threads
+                self._pool_size = new_pool
+                self._loaded_dir = None
+                self._vision_pool = None
+                self._text_loaded_dir = None
+                self._text_sess = None
 
     def is_available(self, data_dir: Path | None) -> bool:
         if not data_dir:
@@ -155,40 +172,61 @@ class ClipEmbedder:
             and (clip_dir / "merges.txt").exists()
         )
 
-    def _ensure_loaded(self, data_dir: Path) -> None:
+    def _make_session_options(self) -> ort.SessionOptions:
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = self._threads
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.log_severity_level = 3
+        return opts
+
+    def _ensure_vision_loaded(self, data_dir: Path) -> None:
         with self._lock:
-            if self._loaded_dir == data_dir and self._vision_sess is not None:
+            if self._loaded_dir == data_dir and self._vision_pool is not None:
                 return
             clip_dir = data_dir / "models" / "clip"
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = self._threads
-            opts.inter_op_num_threads = 1
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            opts = self._make_session_options()
+            pool: queue.Queue[ort.InferenceSession] = queue.Queue()
+            for _ in range(self._pool_size):
+                sess = ort.InferenceSession(
+                    str(clip_dir / "vision.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
+                )
+                pool.put(sess)
+                if not self._vision_in_name:
+                    self._vision_in_name = sess.get_inputs()[0].name
+                    out_names = [o.name for o in sess.get_outputs()]
+                    self._vision_out_name = "image_embeds" if "image_embeds" in out_names else out_names[0]
+            self._vision_pool = pool
+            self._loaded_dir = data_dir
 
-            self._vision_sess = ort.InferenceSession(
-                str(clip_dir / "vision.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
-            )
+    def _ensure_text_loaded(self, data_dir: Path) -> None:
+        with self._lock:
+            if self._text_loaded_dir == data_dir and self._text_sess is not None:
+                return
+            clip_dir = data_dir / "models" / "clip"
+            opts = self._make_session_options()
             self._text_sess = ort.InferenceSession(
                 str(clip_dir / "text.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
             )
             self._tokenizer = ClipBPETokenizer(clip_dir / "vocab.json", clip_dir / "merges.txt")
-            self._loaded_dir = data_dir
+            self._text_loaded_dir = data_dir
 
     def encode_images(self, data_dir: Path, images: list[Image.Image]) -> np.ndarray:
         if not images:
             return np.zeros((0, 512), dtype=np.float32)
-        self._ensure_loaded(data_dir)
-        assert self._vision_sess is not None
         batch = np.concatenate([preprocess_clip_image(im) for im in images], axis=0)
-        in_name = self._vision_sess.get_inputs()[0].name
-        out_names = [o.name for o in self._vision_sess.get_outputs()]
-        target_out = "image_embeds" if "image_embeds" in out_names else out_names[0]
-        feats = self._vision_sess.run([target_out], {in_name: batch})[0].astype(np.float32)
+        self._ensure_vision_loaded(data_dir)
+        assert self._vision_pool is not None
+        sess = self._vision_pool.get()
+        try:
+            feats = sess.run([self._vision_out_name], {self._vision_in_name: batch})[0].astype(np.float32)
+        finally:
+            self._vision_pool.put(sess)
         norms = np.linalg.norm(feats, axis=1, keepdims=True) + 1e-12
         return feats / norms
 
     def encode_text(self, data_dir: Path, query: str) -> np.ndarray:
-        self._ensure_loaded(data_dir)
+        self._ensure_text_loaded(data_dir)
         assert self._text_sess is not None and self._tokenizer is not None
         input_ids, attn_mask = self._tokenizer.encode(query)
         in_names = {i.name for i in self._text_sess.get_inputs()}
@@ -210,6 +248,8 @@ class ClipVectorStore:
         self._data_dir: Path | None = None
         self._vectors: np.ndarray | None = None   # (N, 512) float16
         self._meta: np.ndarray | None = None      # (N, 2) int64: [media_id, frame_ms]
+        self._pending_vecs: list[np.ndarray] = []
+        self._pending_meta: list[np.ndarray] = []
         self._media_ids: set[int] = set()
         self._dirty: bool = False
 
@@ -219,12 +259,16 @@ class ClipVectorStore:
                 self._data_dir = data_dir
                 self._vectors = None
                 self._meta = None
+                self._pending_vecs = []
+                self._pending_meta = []
                 self._media_ids = set()
                 self._dirty = False
 
     def _load(self) -> None:
         if self._data_dir is None:
             return
+        self._pending_vecs = []
+        self._pending_meta = []
         emb_dir = self._data_dir / "embeddings"
         vec_p = emb_dir / "clip_f16.npy"
         meta_p = emb_dir / "clip_meta.npy"
@@ -236,6 +280,15 @@ class ClipVectorStore:
             self._vectors = np.zeros((0, 512), dtype=np.float16)
             self._meta = np.zeros((0, 2), dtype=np.int64)
             self._media_ids = set()
+
+    def _materialize_locked(self) -> None:
+        if not self._pending_vecs:
+            return
+        assert self._vectors is not None and self._meta is not None
+        self._vectors = np.concatenate([self._vectors, *self._pending_vecs], axis=0)
+        self._meta = np.concatenate([self._meta, *self._pending_meta], axis=0)
+        self._pending_vecs.clear()
+        self._pending_meta.clear()
 
     def has_media(self, data_dir: Path, media_id: int) -> bool:
         with self._lock:
@@ -254,14 +307,14 @@ class ClipVectorStore:
                 self._load()
             new_vecs = np.stack([e[2].astype(np.float16) for e in entries], axis=0)
             new_meta = np.array([[e[0], e[1]] for e in entries], dtype=np.int64)
-            assert self._vectors is not None and self._meta is not None
-            self._vectors = np.concatenate([self._vectors, new_vecs], axis=0)
-            self._meta = np.concatenate([self._meta, new_meta], axis=0)
+            self._pending_vecs.append(new_vecs)
+            self._pending_meta.append(new_meta)
             self._media_ids.update(int(e[0]) for e in entries)
             self._dirty = True
 
     def save(self) -> None:
         with self._lock:
+            self._materialize_locked()
             if not self._dirty or self._data_dir is None or self._vectors is None or self._meta is None:
                 return
             emb_dir = self._data_dir / "embeddings"
@@ -280,6 +333,7 @@ class ClipVectorStore:
             if self._data_dir != data_dir or self._vectors is None:
                 self._data_dir = data_dir
                 self._load()
+            self._materialize_locked()
             if self._vectors is None or self._meta is None or len(self._vectors) == 0:
                 return []
             # Fast matrix multiply in float32
@@ -307,6 +361,7 @@ class ClipVectorStore:
             if self._data_dir != data_dir or self._vectors is None:
                 self._data_dir = data_dir
                 self._load()
+            self._materialize_locked()
             if self._vectors is None or self._meta is None or len(self._vectors) == 0:
                 return []
             mask = self._meta[:, 0] == media_id
