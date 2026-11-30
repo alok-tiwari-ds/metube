@@ -750,6 +750,7 @@ class IndexPipeline:
         def _fetch_one(t_sec: float) -> tuple[int, Image.Image] | None:
             cmd = [
                 "ffmpeg",
+                "-nostdin",
                 "-v",
                 "error",
                 "-threads",
@@ -771,7 +772,10 @@ class IndexPipeline:
                 "3",
                 "-",
             ]
-            res = subprocess.run(cmd, capture_output=True, timeout=15)
+            try:
+                res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                return None
             if res.returncode == 0 and res.stdout:
                 try:
                     with Image.open(io.BytesIO(res.stdout)) as im:
@@ -918,6 +922,8 @@ class IndexPipeline:
             if need_faces:
                 max_f = 6 if (r["duration_ms"] or 0) > 60_000 else 4
                 frames = self._extract_video_keyframes(src, r["duration_ms"], max_frames=max_f)
+                if not frames:
+                    frames = self._load_sprite_frames(data_dir, mid, max_frames=6)
             else:
                 frames = self._load_sprite_frames(data_dir, mid, max_frames=8)
                 if not frames:

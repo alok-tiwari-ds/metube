@@ -7,9 +7,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageFile, ImageOps
 import pillow_heif
 
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 pillow_heif.register_heif_opener()
 
 THUMB_HEIGHT = 400
@@ -170,6 +171,7 @@ def generate_video_poster(
     def _poster_cmd(ss: str) -> list[str]:
         return [
             "ffmpeg",
+            "-nostdin",
             "-y",
             "-v",
             "error",
@@ -191,9 +193,9 @@ def generate_video_poster(
             str(tmp_t),
         ]
 
-    res = subprocess.run(_poster_cmd(f"{seek_sec:.2f}"), capture_output=True, timeout=25)
+    res = subprocess.run(_poster_cmd(f"{seek_sec:.2f}"), stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
     if res.returncode != 0 or not tmp_t.exists() or tmp_t.stat().st_size == 0:
-        subprocess.run(_poster_cmd("0"), check=True, capture_output=True, timeout=25)
+        subprocess.run(_poster_cmd("0"), check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
     tmp_t.replace(t_path)
     return t_path
 
@@ -219,6 +221,7 @@ def generate_video_sprite(
     file_size = src_path.stat().st_size if src_path.exists() else 0
     tmp_webp = s_webp.with_suffix(".tmp.webp")
 
+    used_single_pass = False
     if file_size <= 300 * 1024 * 1024:
         count = min(24, max(4, int(math.ceil(dur_sec / 3.0))))
         if dur_sec < 4.0:
@@ -232,8 +235,8 @@ def generate_video_sprite(
             f"tile={SPRITE_COLS}x{rows}"
         )
 
-        def _run_pass(skip_nokey: bool) -> subprocess.CompletedProcess:
-            cmd = ["ffmpeg", "-y", "-v", "error", "-threads", "2"]
+        def _run_pass(skip_nokey: bool) -> subprocess.CompletedProcess | None:
+            cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-threads", "2"]
             if skip_nokey:
                 cmd.extend(["-skip_frame", "nokey"])
             cmd.extend([
@@ -244,19 +247,26 @@ def generate_video_sprite(
                 "-quality", "72",
                 str(tmp_webp),
             ])
-            return subprocess.run(cmd, capture_output=True, timeout=60)
+            try:
+                return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                tmp_webp.unlink(missing_ok=True)
+                return None
 
         res = _run_pass(skip_nokey=True)
-        if res.returncode != 0 or not tmp_webp.exists() or tmp_webp.stat().st_size == 0:
+        if res is None or res.returncode != 0 or not tmp_webp.exists() or tmp_webp.stat().st_size == 0:
             tmp_webp.unlink(missing_ok=True)
             res = _run_pass(skip_nokey=False)
-            if res.returncode != 0 or not tmp_webp.exists() or tmp_webp.stat().st_size == 0:
-                raise RuntimeError(res.stderr.decode(errors="replace") or f"Sprite generation failed for {src_path}")
 
-        tmp_webp.replace(s_webp)
-        step_ms = int((dur_sec * 1000.0) / count)
-        timestamps_ms = [min(int(dur_sec * 1000), i * step_ms) for i in range(count)]
-    else:
+        if res is not None and res.returncode == 0 and tmp_webp.exists() and tmp_webp.stat().st_size > 0:
+            tmp_webp.replace(s_webp)
+            step_ms = int((dur_sec * 1000.0) / count)
+            timestamps_ms = [min(int(dur_sec * 1000), i * step_ms) for i in range(count)]
+            used_single_pass = True
+        else:
+            tmp_webp.unlink(missing_ok=True)
+
+    if not used_single_pass:
         count = min(16, max(6, int(math.ceil(dur_sec / 8.0))))
         rows = max(1, int(math.ceil(count / SPRITE_COLS)))
         span = max(0.5, dur_sec - 0.5)
@@ -272,6 +282,7 @@ def generate_video_sprite(
         for i, t_sec in enumerate(seek_times):
             cmd = [
                 "ffmpeg",
+                "-nostdin",
                 "-v",
                 "error",
                 "-threads",
@@ -291,7 +302,10 @@ def generate_video_sprite(
                 "rgb24",
                 "-",
             ]
-            res = subprocess.run(cmd, capture_output=True, timeout=15)
+            try:
+                res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            except subprocess.TimeoutExpired:
+                continue
             if res.returncode == 0 and len(res.stdout) >= frame_bytes:
                 tile = Image.frombytes("RGB", (SPRITE_FRAME_W, SPRITE_FRAME_H), res.stdout[:frame_bytes])
                 col = len(extracted_ts) % SPRITE_COLS

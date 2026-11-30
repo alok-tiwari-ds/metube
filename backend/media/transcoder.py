@@ -34,6 +34,7 @@ def detect_vaapi_available() -> bool:
             proc = subprocess.run(
                 [
                     "ffmpeg",
+                    "-nostdin",
                     "-y",
                     "-v",
                     "error",
@@ -51,6 +52,7 @@ def detect_vaapi_available() -> bool:
                     "null",
                     "-",
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=8,
             )
@@ -116,6 +118,7 @@ def ensure_transcoded_mp4(
         def _run_libx264() -> None:
             cmd = [
                 "ffmpeg",
+                "-nostdin",
                 "-y",
                 "-v",
                 "error",
@@ -137,11 +140,12 @@ def ensure_transcoded_mp4(
                 "+faststart",
                 str(tmp_path),
             ]
-            subprocess.run(cmd, check=True, capture_output=True, timeout=1800)
+            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
 
         if detect_vaapi_available():
             cmd_vaapi = [
                 "ffmpeg",
+                "-nostdin",
                 "-y",
                 "-v",
                 "error",
@@ -163,7 +167,7 @@ def ensure_transcoded_mp4(
                 "+faststart",
                 str(tmp_path),
             ]
-            res = subprocess.run(cmd_vaapi, capture_output=True, timeout=1800)
+            res = subprocess.run(cmd_vaapi, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
             if res.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
                 tmp_path.unlink(missing_ok=True)
                 _run_libx264()

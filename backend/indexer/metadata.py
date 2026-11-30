@@ -195,6 +195,7 @@ def extract_video_metadata(file_path: Path) -> dict[str, Any]:
                 "-show_streams",
                 str(file_path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
