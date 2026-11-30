@@ -80,11 +80,13 @@ def _extract_largest_embedded_jpeg(src_path: Path) -> Image.Image | None:
     return best_img
 
 
-def _open_image_best(src_path: Path) -> Image.Image:
+def _open_image_best(src_path: Path, draft_size: tuple[int, int] | None = None) -> Image.Image:
     """Open standard image, HEIC, or DNG (JPEG-in-DNG or TIFF-DNG)."""
     img: Image.Image | None = None
     try:
         img = Image.open(src_path)
+        if draft_size is not None and img.format == "JPEG":
+            img.draft("RGB", draft_size)
         img = ImageOps.exif_transpose(img)
         if src_path.suffix.lower() in (".dng", ".cr2", ".nef") and min(img.size) < 400:
             emb = _extract_largest_embedded_jpeg(src_path)
@@ -120,7 +122,8 @@ def generate_photo_thumb_and_preview(
         return t_path
 
     t_path.parent.mkdir(parents=True, exist_ok=True)
-    with _open_image_best(src_path) as img:
+    draft_target = None if needs_preview else (1200, 1200)
+    with _open_image_best(src_path, draft_size=draft_target) as img:
         w, h = img.size
         if not t_path.exists():
             scale = THUMB_HEIGHT / max(1, h)
@@ -132,7 +135,7 @@ def generate_photo_thumb_and_preview(
                 new_h = max(1, int(round(h * (1200 / max(1, w)))))
             thumb = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
             tmp_t = t_path.with_suffix(".tmp.webp")
-            thumb.save(tmp_t, format="WEBP", quality=80, method=4)
+            thumb.save(tmp_t, format="WEBP", quality=80, method=2)
             tmp_t.replace(t_path)
 
         if needs_preview and not p_path.exists():
@@ -140,7 +143,7 @@ def generate_photo_thumb_and_preview(
             prev = img.copy()
             prev.thumbnail((PREVIEW_MAX_DIM, PREVIEW_MAX_DIM), Image.Resampling.LANCZOS)
             tmp_p = p_path.with_suffix(".tmp.webp")
-            prev.save(tmp_p, format="WEBP", quality=88, method=4)
+            prev.save(tmp_p, format="WEBP", quality=88, method=2)
             tmp_p.replace(p_path)
 
     return t_path
@@ -170,6 +173,8 @@ def generate_video_poster(
             "-y",
             "-v",
             "error",
+            "-threads",
+            "2",
             "-ss",
             ss,
             "-noaccurate_seek",
@@ -201,8 +206,8 @@ def generate_video_sprite(
 ) -> tuple[Path, Path]:
     """Generate a YouTube-style WebP seekbar sprite sheet + JSON timestamp metadata.
 
-    Uses single-pass tile decoding for short/small clips and fast input keyframe seeking
-    for long/large (e.g. 4K HEVC) videos so multi-GB files finish in seconds.
+    Uses single-pass tile decoding for tiny clips and fast input keyframe seeking
+    for everything else so multi-MB/GB 4K clips finish quickly.
     """
     s_webp = sprite_webp_path(data_dir, media_id)
     s_json = sprite_json_path(data_dir, media_id)
@@ -214,7 +219,7 @@ def generate_video_sprite(
     file_size = src_path.stat().st_size if src_path.exists() else 0
     tmp_webp = s_webp.with_suffix(".tmp.webp")
 
-    if dur_sec <= 20.0 and file_size <= 50 * 1024 * 1024:
+    if dur_sec <= 6.0 and file_size <= 10 * 1024 * 1024:
         count = min(SPRITE_MAX_FRAMES, max(4, int(math.ceil(dur_sec / 2.0))))
         if dur_sec < 4.0:
             count = max(2, int(math.ceil(dur_sec)))
@@ -231,6 +236,8 @@ def generate_video_sprite(
             "-y",
             "-v",
             "error",
+            "-threads",
+            "2",
             "-i",
             str(src_path),
             "-vf",
@@ -265,6 +272,8 @@ def generate_video_sprite(
                 "ffmpeg",
                 "-v",
                 "error",
+                "-threads",
+                "2",
                 "-ss",
                 f"{t_sec:.2f}",
                 "-noaccurate_seek",
@@ -295,7 +304,7 @@ def generate_video_sprite(
         actual_rows = max(1, int(math.ceil(actual_count / SPRITE_COLS)))
         if actual_rows < rows:
             sheet = sheet.crop((0, 0, SPRITE_COLS * SPRITE_FRAME_W, actual_rows * SPRITE_FRAME_H))
-        sheet.save(tmp_webp, format="WEBP", quality=72, method=4)
+        sheet.save(tmp_webp, format="WEBP", quality=72, method=2)
         tmp_webp.replace(s_webp)
         count = actual_count
         rows = actual_rows

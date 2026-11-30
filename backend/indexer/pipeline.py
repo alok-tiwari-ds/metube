@@ -152,7 +152,12 @@ class IndexPipeline:
             if stage in ("1", "scan", "all"):
                 self._run_stage1_scan(takeout_root, data_dir, limit=limit)
             if not self._stop_evt.is_set() and stage in ("2", "thumbs", "all"):
-                self._run_stage2_thumbs(takeout_root, data_dir, limit=limit)
+                self._run_stage2_thumbs(
+                    takeout_root,
+                    data_dir,
+                    limit=limit,
+                    workers=max(2, min(6, cfg.ai_threads)),
+                )
             if not self._stop_evt.is_set() and stage in ("3", "ai", "all"):
                 self._run_stage3_ai(takeout_root, data_dir, cfg, limit=limit)
         except Exception as exc:
@@ -552,7 +557,15 @@ class IndexPipeline:
                 for vid_id in set(companion_ids):
                     wconn.execute("UPDATE media SET is_motion_companion = 1 WHERE id = ?", (vid_id,))
 
-    def _run_stage2_thumbs(self, takeout_root: Path, data_dir: Path, limit: int | None = None) -> None:
+    def _run_stage2_thumbs(
+        self,
+        takeout_root: Path,
+        data_dir: Path,
+        limit: int | None = None,
+        workers: int = 4,
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         self._update(stage="stage2_thumbs", processed=0, total=0, current_item="Preparing thumbnails...")
         conn = self._db.get_conn()
         sql = """
@@ -566,50 +579,84 @@ class IndexPipeline:
         rows = conn.execute(sql).fetchall()
         total = len(rows)
         self._update(total=total, processed=0)
+        if total == 0:
+            return
         t0 = time.monotonic()
 
-        for idx, r in enumerate(rows, start=1):
-            if self._wait_if_paused():
+        video_sem = threading.Semaphore(2)
+        pending_updates: list[tuple[int, int]] = []  # (sprite_ready, media_id)
+        done_count = 0
+
+        def _flush_thumb_batch() -> None:
+            if not pending_updates:
                 return
+            with self._db.write_tx() as wconn:
+                wconn.executemany(
+                    "UPDATE media SET thumb_ready = 1, sprite_ready = ? WHERE id = ?",
+                    pending_updates,
+                )
+            pending_updates.clear()
+
+        def _process_one(r: sqlite3.Row) -> tuple[int, int, str] | None:
+            if self._stop_evt.is_set():
+                return None
             mid = int(r["id"])
             src = takeout_root / r["rel_path"]
-            self._update(processed=idx - 1, current_item=r["rel_path"])
             if not src.exists():
-                self._update(errors=self._status["errors"] + 1, last_error=f"Missing file: {src}")
-                continue
+                raise FileNotFoundError(f"Missing file: {src}")
 
-            try:
-                if r["media_type"] == "photo":
-                    needs_prev = r["mime_type"] not in ("image/jpeg", "image/png", "image/gif", "image/webp", "image/avif")
-                    t_file = thumb_path(data_dir, mid)
-                    p_file = preview_path(data_dir, mid)
-                    t_ok = t_file.exists() and t_file.stat().st_size > 0
-                    p_ok = (not needs_prev) or (p_file.exists() and p_file.stat().st_size > 0)
-                    if not (t_ok and p_ok):
-                        generate_photo_thumb_and_preview(src, data_dir, mid, needs_preview=needs_prev)
-                    with self._db.write_tx() as wconn:
-                        wconn.execute("UPDATE media SET thumb_ready = 1 WHERE id = ?", (mid,))
-                else:
-                    t_file = thumb_path(data_dir, mid)
-                    if not (t_file.exists() and t_file.stat().st_size > 0):
-                        generate_video_poster(src, data_dir, mid, r["duration_ms"])
-                    sprite_done = int(r["sprite_ready"])
-                    if r["is_motion_companion"] == 0 and sprite_done == 0:
-                        sw = sprite_webp_path(data_dir, mid)
-                        sj = sprite_json_path(data_dir, mid)
-                        if not (sw.exists() and sw.stat().st_size > 0 and sj.exists() and sj.stat().st_size > 0):
-                            generate_video_sprite(src, data_dir, mid, r["duration_ms"])
-                        sprite_done = 1
-                    with self._db.write_tx() as wconn:
-                        wconn.execute(
-                            "UPDATE media SET thumb_ready = 1, sprite_ready = ? WHERE id = ?",
-                            (sprite_done, mid),
+            if r["media_type"] == "photo":
+                needs_prev = r["mime_type"] not in ("image/jpeg", "image/png", "image/gif", "image/webp", "image/avif")
+                t_file = thumb_path(data_dir, mid)
+                p_file = preview_path(data_dir, mid)
+                t_ok = t_file.exists() and t_file.stat().st_size > 0
+                p_ok = (not needs_prev) or (p_file.exists() and p_file.stat().st_size > 0)
+                if not (t_ok and p_ok):
+                    generate_photo_thumb_and_preview(src, data_dir, mid, needs_preview=needs_prev)
+                return (0, mid, r["rel_path"])
+
+            with video_sem:
+                t_file = thumb_path(data_dir, mid)
+                if not (t_file.exists() and t_file.stat().st_size > 0):
+                    generate_video_poster(src, data_dir, mid, r["duration_ms"])
+                sprite_done = int(r["sprite_ready"])
+                if r["is_motion_companion"] == 0 and sprite_done == 0:
+                    sw = sprite_webp_path(data_dir, mid)
+                    sj = sprite_json_path(data_dir, mid)
+                    if not (sw.exists() and sw.stat().st_size > 0 and sj.exists() and sj.stat().st_size > 0):
+                        generate_video_sprite(src, data_dir, mid, r["duration_ms"])
+                    sprite_done = 1
+                return (sprite_done, mid, r["rel_path"])
+
+        pool_size = max(1, min(workers, total))
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            window = 64
+            for start in range(0, total, window):
+                if self._wait_if_paused():
+                    _flush_thumb_batch()
+                    return
+                chunk = rows[start : start + window]
+                futures = {pool.submit(_process_one, r): r for r in chunk}
+                for fut in as_completed(futures):
+                    r = futures[fut]
+                    done_count += 1
+                    try:
+                        res = fut.result()
+                        if res is not None:
+                            sprite_done, mid, rel = res
+                            pending_updates.append((sprite_done, mid))
+                            if len(pending_updates) >= 25:
+                                _flush_thumb_batch()
+                            elapsed = max(0.01, time.monotonic() - t0)
+                            self._update(processed=done_count, current_item=rel, items_per_sec=round(done_count / elapsed, 1))
+                    except Exception as exc:
+                        self._update(
+                            processed=done_count,
+                            errors=self._status["errors"] + 1,
+                            last_error=f"{r['rel_path']}: {exc}",
                         )
-            except Exception as exc:
-                self._update(errors=self._status["errors"] + 1, last_error=f"{r['rel_path']}: {exc}")
 
-            elapsed = max(0.01, time.monotonic() - t0)
-            self._update(processed=idx, items_per_sec=round(idx / elapsed, 1))
+        _flush_thumb_batch()
 
     def _extract_video_keyframes(self, src_path: Path, duration_ms: int | None, max_frames: int = 8) -> list[tuple[int, Image.Image]]:
         """Sample up to max_frames PIL images using fast input keyframe seeking."""
