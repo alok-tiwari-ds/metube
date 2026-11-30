@@ -34,7 +34,7 @@ sudo apt install -y ffmpeg sqlite3 python3 python3-venv nodejs npm
 Clone the repository and install Python + frontend dependencies:
 
 ```bash
-git clone <your-repo-url> metube
+git clone https://github.com/alok-tiwari-ds/metube.git
 cd metube
 ```
 
