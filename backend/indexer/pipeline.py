@@ -156,7 +156,7 @@ class IndexPipeline:
                     takeout_root,
                     data_dir,
                     limit=limit,
-                    workers=max(2, min(6, cfg.ai_threads)),
+                    workers=max(4, min(6, (os.cpu_count() or 6) - 2)),
                 )
             if not self._stop_evt.is_set() and stage in ("3", "ai", "all"):
                 self._run_stage3_ai(takeout_root, data_dir, cfg, limit=limit)
@@ -562,9 +562,9 @@ class IndexPipeline:
         takeout_root: Path,
         data_dir: Path,
         limit: int | None = None,
-        workers: int = 4,
+        workers: int = 5,
     ) -> None:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
         self._update(stage="stage2_thumbs", processed=0, total=0, current_item="Preparing thumbnails...")
         conn = self._db.get_conn()
@@ -583,19 +583,24 @@ class IndexPipeline:
             return
         t0 = time.monotonic()
 
-        video_sem = threading.Semaphore(2)
+        photo_rows = [r for r in rows if r["media_type"] == "photo"]
+        video_rows = [r for r in rows if r["media_type"] != "photo"]
+
+        state_lock = threading.Lock()
         pending_updates: list[tuple[int, int]] = []  # (sprite_ready, media_id)
         done_count = 0
 
         def _flush_thumb_batch() -> None:
-            if not pending_updates:
-                return
+            with state_lock:
+                if not pending_updates:
+                    return
+                batch = list(pending_updates)
+                pending_updates.clear()
             with self._db.write_tx() as wconn:
                 wconn.executemany(
                     "UPDATE media SET thumb_ready = 1, sprite_ready = ? WHERE id = ?",
-                    pending_updates,
+                    batch,
                 )
-            pending_updates.clear()
 
         def _process_one(r: sqlite3.Row) -> tuple[int, int, str] | None:
             if self._stop_evt.is_set():
@@ -615,37 +620,73 @@ class IndexPipeline:
                     generate_photo_thumb_and_preview(src, data_dir, mid, needs_preview=needs_prev)
                 return (0, mid, r["rel_path"])
 
-            with video_sem:
-                t_file = thumb_path(data_dir, mid)
-                if not (t_file.exists() and t_file.stat().st_size > 0):
-                    generate_video_poster(src, data_dir, mid, r["duration_ms"])
-                sprite_done = int(r["sprite_ready"])
-                if r["is_motion_companion"] == 0 and sprite_done == 0:
-                    sw = sprite_webp_path(data_dir, mid)
-                    sj = sprite_json_path(data_dir, mid)
-                    if not (sw.exists() and sw.stat().st_size > 0 and sj.exists() and sj.stat().st_size > 0):
-                        generate_video_sprite(src, data_dir, mid, r["duration_ms"])
-                    sprite_done = 1
-                return (sprite_done, mid, r["rel_path"])
+            t_file = thumb_path(data_dir, mid)
+            if not (t_file.exists() and t_file.stat().st_size > 0):
+                generate_video_poster(src, data_dir, mid, r["duration_ms"])
+            sprite_done = int(r["sprite_ready"])
+            if r["is_motion_companion"] == 0 and sprite_done == 0:
+                sw = sprite_webp_path(data_dir, mid)
+                sj = sprite_json_path(data_dir, mid)
+                if not (sw.exists() and sw.stat().st_size > 0 and sj.exists() and sj.stat().st_size > 0):
+                    generate_video_sprite(src, data_dir, mid, r["duration_ms"])
+                sprite_done = 1
+            return (sprite_done, mid, r["rel_path"])
 
-        pool_size = max(1, min(workers, total))
-        with ThreadPoolExecutor(max_workers=pool_size) as pool:
-            window = 64
-            for start in range(0, total, window):
+        photo_workers = max(2, min(6, workers))
+        video_workers = 3
+        photo_iter = iter(photo_rows)
+        video_iter = iter(video_rows)
+        photo_in_flight = photo_workers * 2
+        video_in_flight = video_workers * 2
+
+        with (
+            ThreadPoolExecutor(max_workers=photo_workers) as photo_pool,
+            ThreadPoolExecutor(max_workers=video_workers) as video_pool,
+        ):
+            active: dict[Any, tuple[str, sqlite3.Row]] = {}
+            photo_exhausted = False
+            video_exhausted = False
+
+            def _refill() -> None:
+                nonlocal photo_exhausted, video_exhausted
+                cur_p = sum(1 for k, _ in active.values() if k == "photo")
+                while not photo_exhausted and cur_p < photo_in_flight:
+                    try:
+                        r = next(photo_iter)
+                        active[photo_pool.submit(_process_one, r)] = ("photo", r)
+                        cur_p += 1
+                    except StopIteration:
+                        photo_exhausted = True
+                        break
+                cur_v = sum(1 for k, _ in active.values() if k == "video")
+                while not video_exhausted and cur_v < video_in_flight:
+                    try:
+                        r = next(video_iter)
+                        active[video_pool.submit(_process_one, r)] = ("video", r)
+                        cur_v += 1
+                    except StopIteration:
+                        video_exhausted = True
+                        break
+
+            _refill()
+            while active:
                 if self._wait_if_paused():
                     _flush_thumb_batch()
                     return
-                chunk = rows[start : start + window]
-                futures = {pool.submit(_process_one, r): r for r in chunk}
-                for fut in as_completed(futures):
-                    r = futures[fut]
+                done_futs, _ = wait(active.keys(), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    _, r = active.pop(fut)
                     done_count += 1
                     try:
                         res = fut.result()
                         if res is not None:
                             sprite_done, mid, rel = res
-                            pending_updates.append((sprite_done, mid))
-                            if len(pending_updates) >= 25:
+                            should_flush = False
+                            with state_lock:
+                                pending_updates.append((sprite_done, mid))
+                                if len(pending_updates) >= 40:
+                                    should_flush = True
+                            if should_flush:
                                 _flush_thumb_batch()
                             elapsed = max(0.01, time.monotonic() - t0)
                             self._update(processed=done_count, current_item=rel, items_per_sec=round(done_count / elapsed, 1))
@@ -655,6 +696,7 @@ class IndexPipeline:
                             errors=self._status["errors"] + 1,
                             last_error=f"{r['rel_path']}: {exc}",
                         )
+                _refill()
 
         _flush_thumb_batch()
 

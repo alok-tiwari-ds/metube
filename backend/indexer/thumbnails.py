@@ -206,8 +206,8 @@ def generate_video_sprite(
 ) -> tuple[Path, Path]:
     """Generate a YouTube-style WebP seekbar sprite sheet + JSON timestamp metadata.
 
-    Uses single-pass tile decoding for tiny clips and fast input keyframe seeking
-    for everything else so multi-MB/GB 4K clips finish quickly.
+    Branch A (<= 300 MB): single-pass FFmpeg with -skip_frame nokey (keyframe-only decode).
+    Branch B (> 300 MB): fast input keyframe seeking across 16 evenly spaced timestamps.
     """
     s_webp = sprite_webp_path(data_dir, media_id)
     s_json = sprite_json_path(data_dir, media_id)
@@ -219,8 +219,8 @@ def generate_video_sprite(
     file_size = src_path.stat().st_size if src_path.exists() else 0
     tmp_webp = s_webp.with_suffix(".tmp.webp")
 
-    if dur_sec <= 6.0 and file_size <= 10 * 1024 * 1024:
-        count = min(SPRITE_MAX_FRAMES, max(4, int(math.ceil(dur_sec / 2.0))))
+    if file_size <= 300 * 1024 * 1024:
+        count = min(24, max(4, int(math.ceil(dur_sec / 3.0))))
         if dur_sec < 4.0:
             count = max(2, int(math.ceil(dur_sec)))
         fps_val = count / dur_sec
@@ -231,31 +231,33 @@ def generate_video_sprite(
             f"pad={SPRITE_FRAME_W}:{SPRITE_FRAME_H}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"tile={SPRITE_COLS}x{rows}"
         )
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-threads",
-            "2",
-            "-i",
-            str(src_path),
-            "-vf",
-            vf,
-            "-frames:v",
-            "1",
-            "-c:v",
-            "libwebp",
-            "-quality",
-            "72",
-            str(tmp_webp),
-        ]
-        subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+
+        def _run_pass(skip_nokey: bool) -> subprocess.CompletedProcess:
+            cmd = ["ffmpeg", "-y", "-v", "error", "-threads", "2"]
+            if skip_nokey:
+                cmd.extend(["-skip_frame", "nokey"])
+            cmd.extend([
+                "-i", str(src_path),
+                "-vf", vf,
+                "-frames:v", "1",
+                "-c:v", "libwebp",
+                "-quality", "72",
+                str(tmp_webp),
+            ])
+            return subprocess.run(cmd, capture_output=True, timeout=60)
+
+        res = _run_pass(skip_nokey=True)
+        if res.returncode != 0 or not tmp_webp.exists() or tmp_webp.stat().st_size == 0:
+            tmp_webp.unlink(missing_ok=True)
+            res = _run_pass(skip_nokey=False)
+            if res.returncode != 0 or not tmp_webp.exists() or tmp_webp.stat().st_size == 0:
+                raise RuntimeError(res.stderr.decode(errors="replace") or f"Sprite generation failed for {src_path}")
+
         tmp_webp.replace(s_webp)
         step_ms = int((dur_sec * 1000.0) / count)
         timestamps_ms = [min(int(dur_sec * 1000), i * step_ms) for i in range(count)]
     else:
-        count = min(32, max(6, int(math.ceil(dur_sec / 4.0))))
+        count = min(16, max(6, int(math.ceil(dur_sec / 8.0))))
         rows = max(1, int(math.ceil(count / SPRITE_COLS)))
         span = max(0.5, dur_sec - 0.5)
         seek_times = [min(span, 0.25 + (i * span) / max(1, count)) for i in range(count)]
